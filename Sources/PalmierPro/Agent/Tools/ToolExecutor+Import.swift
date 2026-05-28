@@ -45,6 +45,7 @@ extension ToolExecutor {
 
     private func importFromPath(editor: EditorViewModel, path: String, name: String?, folderId: String?) throws -> ToolResult {
         let fileURL = URL(fileURLWithPath: path)
+        try Self.ensurePathAllowed(fileURL, editor: editor)
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             throw ToolError("File not found: \(path)")
         }
@@ -105,6 +106,9 @@ extension ToolExecutor {
         }
         guard let host = url.host(percentEncoded: false), !host.isEmpty else {
             throw ToolError("source.url has no host")
+        }
+        if let reason = Self.blockedURLHostReason(host) {
+            throw ToolError("source.url \(reason)")
         }
 
         let fileExt: String
@@ -186,7 +190,7 @@ extension ToolExecutor {
             await editor.finalizeImportedAsset(asset)
         } catch {
             let message = (error as? ToolError)?.message ?? error.localizedDescription
-            Log.project.error("import_media download failed url=\(remoteURL.absoluteString) error=\(message)")
+            Log.project.error("import_media download failed host=\(remoteURL.host(percentEncoded: false) ?? "?") error=\(message)")
             asset.generationStatus = .failed(message)
         }
     }
@@ -217,6 +221,53 @@ extension ToolExecutor {
         case "image/heic", "image/heif": return "heic"
         default: return nil
         }
+    }
+
+    /// Confines agent path-imports to the open project and the app's storage directory, so a
+    /// connected client can't read arbitrary media files elsewhere on disk. GUI drag-and-drop
+    /// import is unaffected.
+    static func ensurePathAllowed(_ fileURL: URL, editor: EditorViewModel) throws {
+        let target = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+        var roots = [Project.storageDirectory]
+        if let projectURL = editor.projectURL { roots.append(projectURL) }
+        let allowed = roots.contains { root in
+            let base = root.standardizedFileURL.resolvingSymlinksInPath().path
+            return target == base || target.hasPrefix(base + "/")
+        }
+        guard allowed else {
+            throw ToolError("Path imports are restricted to the current project and ~/Documents/Palmier Pro. Drag the file into the app to import media from elsewhere.")
+        }
+    }
+
+    /// Blocks fetches to loopback / link-local / private / metadata addresses when the URL host
+    /// is an IP literal. Hostnames that resolve to internal IPs are not covered here.
+    static func blockedURLHostReason(_ host: String) -> String? {
+        var h = host.lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
+        if h == "localhost" { return "must not point at localhost" }
+        if let o = ipv4Octets(h) {
+            if o[0] == 127 { return "must not point at a loopback address" }
+            if o[0] == 0 { return "must not point at 0.0.0.0/8" }
+            if o[0] == 10 { return "must not point at a private network" }
+            if o[0] == 172 && (16...31).contains(o[1]) { return "must not point at a private network" }
+            if o[0] == 192 && o[1] == 168 { return "must not point at a private network" }
+            if o[0] == 169 && o[1] == 254 { return "must not point at a link-local/metadata address" }
+        }
+        if h == "::1" { return "must not point at a loopback address" }
+        if h.hasPrefix("fe80") { return "must not point at a link-local address" }
+        if h.hasPrefix("fc") || h.hasPrefix("fd") { return "must not point at a private IPv6 address" }
+        return nil
+    }
+
+    private static func ipv4Octets(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard let n = Int(p), (0...255).contains(n) else { return nil }
+            out.append(n)
+        }
+        return out
     }
 }
 

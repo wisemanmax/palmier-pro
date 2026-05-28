@@ -205,7 +205,7 @@ final class GenerationService {
             return true
         } catch {
             let message = error.localizedDescription
-            Log.generation.error("download failed url=\(remoteURL.absoluteString) error=\(message)")
+            Log.generation.error("download failed host=\(remoteURL.host(percentEncoded: false) ?? "?") error=\(message)")
             asset.pendingDownloadURL = remoteURL
             asset.generationStatus = .failed(message)
             return false

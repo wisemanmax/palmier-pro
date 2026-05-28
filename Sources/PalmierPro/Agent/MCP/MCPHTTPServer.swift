@@ -22,7 +22,9 @@ actor MCPHTTPServer {
             Log.mcp.fault("invalid port \(self.port)")
             throw NSError(domain: "MCPHTTPServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid port \(port)"])
         }
-        listener = try NWListener(using: params, on: endpointPort)
+        // Bind to loopback only — the server must never be reachable from the local network.
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: endpointPort)
+        listener = try NWListener(using: params)
 
         listener?.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
@@ -41,6 +43,8 @@ actor MCPHTTPServer {
     // MARK: - Connection
 
     private func handleConnection(_ connection: NWConnection) async {
+        // Origin/Host are enforced in `handle(...)` via `isLoopbackRequest` before any
+        // request reaches the transport, so the SDK's own Origin check stays disabled.
         let pipeline = StandardValidationPipeline(validators: [
             OriginValidator.disabled,
             ContentTypeValidator(),
@@ -64,6 +68,12 @@ actor MCPHTTPServer {
     private func handle(data: Data, connection: NWConnection, transport: StatelessHTTPServerTransport) async {
         guard let request = parseHTTPRequest(data) else {
             sendRaw("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", on: connection, keepAlive: false)
+            return
+        }
+
+        guard Self.isLoopbackRequest(request) else {
+            Log.mcp.notice("rejected non-loopback request host=\(Self.headerValue("Host", in: request) ?? "(none)")")
+            sendRaw("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", on: connection, keepAlive: false)
             return
         }
 
@@ -126,6 +136,48 @@ actor MCPHTTPServer {
         let bodyString = parts.dropFirst().joined(separator: "\r\n\r\n")
         let body = bodyString.isEmpty ? nil : bodyString.data(using: .utf8)
         return HTTPRequest(method: method, headers: headers, body: body, path: path)
+    }
+
+    // MARK: - Loopback enforcement (DNS-rebinding defense)
+
+    private static let allowedHostnames: Set<String> = ["127.0.0.1", "localhost", "::1"]
+
+    private nonisolated static func headerValue(_ name: String, in request: HTTPRequest) -> String? {
+        request.headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+
+    /// Rejects requests whose `Host`/`Origin` is not loopback. A browser performing a
+    /// DNS-rebinding attack sends `Host: attacker.com`; legitimate local MCP clients send
+    /// `Host: 127.0.0.1:<port>` and no `Origin`.
+    private nonisolated static func isLoopbackRequest(_ request: HTTPRequest) -> Bool {
+        guard let host = headerValue("Host", in: request),
+              allowedHostnames.contains(hostname(fromAuthority: host)) else {
+            return false
+        }
+        if let origin = headerValue("Origin", in: request),
+           !origin.isEmpty, origin.caseInsensitiveCompare("null") != .orderedSame {
+            guard let url = URL(string: origin),
+                  let originHost = url.host(percentEncoded: false),
+                  allowedHostnames.contains(originHost.lowercased()) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Strips the optional `:port` (and IPv6 brackets) from a Host/authority value.
+    private nonisolated static func hostname(fromAuthority authority: String) -> String {
+        var value = authority.trimmingCharacters(in: .whitespaces).lowercased()
+        if value.hasPrefix("[") {
+            if let close = value.firstIndex(of: "]") {
+                return String(value[value.index(after: value.startIndex)..<close])
+            }
+            return value
+        }
+        if let colon = value.lastIndex(of: ":") {
+            value = String(value[..<colon])
+        }
+        return value
     }
 
     private nonisolated func sendRaw(_ string: String, on connection: NWConnection, keepAlive: Bool) {
